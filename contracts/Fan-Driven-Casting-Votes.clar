@@ -9,6 +9,8 @@
 (define-constant err-invalid-choice (err u105))
 (define-constant err-project-exists (err u106))
 (define-constant err-unauthorized (err u107))
+(define-constant err-cannot-delegate-to-self (err u108))
+(define-constant err-delegation-active (err u109))
 (define-constant voting-period u144)
 (define-constant min-voting-tokens u100)
 
@@ -44,6 +46,11 @@
 (define-map project-participants
   { project-id: uint, participant: principal }
   uint
+)
+
+(define-map delegations
+  { delegator: principal, project-id: uint }
+  { delegate: principal, tokens: uint }
 )
 
 (define-public (initialize-tokens (amount uint))
@@ -97,12 +104,80 @@
   )
 )
 
+(define-public (delegate-vote (project-id uint) (delegate principal) (tokens uint))
+  (let (
+    (project (unwrap! (map-get? projects project-id) err-not-found))
+    (user-balance (get-token-balance tx-sender))
+    (delegation-key { delegator: tx-sender, project-id: project-id })
+    (vote-key { project-id: project-id, voter: tx-sender })
+  )
+    (asserts! (not (is-eq tx-sender delegate)) err-cannot-delegate-to-self)
+    (asserts! (get is-active project) err-voting-closed)
+    (asserts! (>= user-balance tokens) err-insufficient-tokens)
+    (asserts! (>= tokens min-voting-tokens) err-insufficient-tokens)
+    (asserts! (is-none (map-get? user-votes vote-key)) err-already-voted)
+    (asserts! (is-none (map-get? delegations delegation-key)) err-delegation-active)
+    
+    (map-set delegations delegation-key { delegate: delegate, tokens: tokens })
+    (ok true)
+  )
+)
+
+(define-public (vote-as-delegate (project-id uint) (delegator principal) (choice uint))
+  (let (
+    (project (unwrap! (map-get? projects project-id) err-not-found))
+    (delegation-key { delegator: delegator, project-id: project-id })
+    (delegation (unwrap! (map-get? delegations delegation-key) err-not-found))
+    (tokens (get tokens delegation))
+    (vote-key { project-id: project-id, voter: delegator })
+    (choices-count (len (get choices project)))
+    (current-height stacks-block-height)
+  )
+    (asserts! (is-eq tx-sender (get delegate delegation)) err-unauthorized)
+    (asserts! (get is-active project) err-voting-closed)
+    (asserts! (<= current-height (get end-height project)) err-voting-closed)
+    (asserts! (>= current-height (get start-height project)) err-voting-closed)
+    (asserts! (< choice choices-count) err-invalid-choice)
+    (asserts! (is-none (map-get? user-votes vote-key)) err-already-voted)
+    
+    (map-set user-votes vote-key { choice: choice, tokens-used: tokens })
+    (map-set project-participants { project-id: project-id, participant: delegator } tokens)
+    (map-delete delegations delegation-key)
+    
+    (let (
+      (current-votes (get votes project))
+      (updated-votes (update-vote-count current-votes choice tokens))
+    )
+      (map-set projects project-id
+        (merge project
+          {
+            votes: updated-votes,
+            total-votes: (+ (get total-votes project) tokens)
+          }
+        )
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (revoke-delegation (project-id uint))
+  (let (
+    (delegation-key { delegator: tx-sender, project-id: project-id })
+    (delegation (unwrap! (map-get? delegations delegation-key) err-not-found))
+  )
+    (map-delete delegations delegation-key)
+    (ok true)
+  )
+)
+
 (define-public (cast-vote (project-id uint) (choice uint) (tokens uint))
   (let (
     (project (unwrap! (map-get? projects project-id) err-not-found))
     (user-balance (get-token-balance tx-sender))
     (current-height stacks-block-height)
     (vote-key { project-id: project-id, voter: tx-sender })
+    (delegation-key { delegator: tx-sender, project-id: project-id })
     (choices-count (len (get choices project)))
   )
     (asserts! (get is-active project) err-voting-closed)
@@ -112,6 +187,7 @@
     (asserts! (>= tokens min-voting-tokens) err-insufficient-tokens)
     (asserts! (< choice choices-count) err-invalid-choice)
     (asserts! (is-none (map-get? user-votes vote-key)) err-already-voted)
+    (asserts! (is-none (map-get? delegations delegation-key)) err-delegation-active)
     
     (map-set user-votes vote-key { choice: choice, tokens-used: tokens })
     (map-set project-participants { project-id: project-id, participant: tx-sender } tokens)
@@ -223,6 +299,17 @@
       winner: (get winner project)
     })
     none
+  )
+)
+
+(define-read-only (get-delegation (delegator principal) (project-id uint))
+  (map-get? delegations { delegator: delegator, project-id: project-id })
+)
+
+(define-read-only (get-delegated-tokens (delegator principal) (project-id uint))
+  (match (map-get? delegations { delegator: delegator, project-id: project-id })
+    delegation (get tokens delegation)
+    u0
   )
 )
 
